@@ -3,10 +3,12 @@
 // count / luminance / greedy-neighbour order, grey / grey+alpha / RGB / RGBA, tRNS key
 // when one transparent value covers all transparency) against every filter choice
 // (fixed 0-4, per-row minimum-sum and fewest-pairs heuristics), weigh each by its real
-// zlib size, and write the winner with zlib level 9. Deterministic: no clock, no
-// randomness, every tie broken by a fixed order, so two runs write identical bytes.
-// Node 22 built-ins only; nothing installed, no network.
-import { deflateSync, inflateSync } from 'node:zlib';
+// zlib size, and write the winner with zlib level 9. The winner is re-weighed with
+// the Z_FILTERED strategy and with block splitting (a fresh Huffman table every
+// 60/90/120 rows via Z_SYNC_FLUSH, dictionary kept), and the smallest stream wins.
+// Deterministic: no clock, no randomness, every tie broken by a fixed order, so two
+// runs write identical bytes. Node 22 built-ins only; nothing installed, no network.
+import { deflateSync, inflateSync, createDeflate, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -382,6 +384,7 @@ function filtered(samples, width, height, bpp, choice, raw) {
 // ---------- Screening ----------
 const L6 = Object.freeze({ level: 6, memLevel: 8 });
 const L9 = Object.freeze({ level: 9, memLevel: 9 });
+const L9F = Object.freeze({ level: 9, memLevel: 9, strategy: constants.Z_FILTERED });
 const FILTERS_PALETTE = [0];
 const FILTERS_PALETTE_LUM = [0, 'minsum'];
 const FILTERS_CHANNELS = [0, 1, 2, 3, 4, 'minsum', 'pairs'];
@@ -414,9 +417,31 @@ function formsOf(rgba) {
   return forms;
 }
 const chunkBytes = (form) => (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
+// Deflate `data` at level 9, flushing a block boundary every `rowsPerChunk` rows
+// (Z_SYNC_FLUSH: the block ends, a fresh Huffman table starts, the dictionary stays).
+// A fresh table per block fits screenshots, whose statistics change row to row.
+// Returns a Promise<Buffer> holding the single zlib stream.
+function deflateSplit(data, rowBytes, rowsPerChunk) {
+  return new Promise((resolve, reject) => {
+    const d = createDeflate({ level: 9, memLevel: 9 });
+    const chunks = [];
+    d.on('data', (c) => chunks.push(c));
+    d.on('error', reject);
+    d.on('end', () => resolve(Buffer.concat(chunks)));
+    const rows = Math.floor(data.length / rowBytes);
+    for (let r = 0; r < rows; r += rowsPerChunk) {
+      const end = Math.min(rows, r + rowsPerChunk);
+      d.write(data.subarray(r * rowBytes, end * rowBytes));
+      if (end < rows) d.flush(constants.Z_SYNC_FLUSH);
+    }
+    d.end();
+  });
+}
 // Screen every form x filter choice at zlib level 6, keep the three smallest, and
 // re-weigh those at level 9 (level 6 and level 9 do not always rank the same).
-function squeeze(rgba, width, height) {
+// The winner is then re-weighed with the Z_FILTERED strategy and with block
+// splitting at a few row-chunk sizes; the smallest stream wins.
+async function squeeze(rgba, width, height) {
   const cands = [];
   let spare = null;
   for (const form of formsOf(rgba)) {
@@ -440,9 +465,18 @@ function squeeze(rgba, width, height) {
   }
   let best = null;
   for (const cand of cands) {
-    const zlib = deflateSync(cand.data, L9);
-    const bytes = zlib.length + chunkBytes(cand.form);
-    if (best === null || bytes < best.bytes) best = { form: cand.form, zlib: new Uint8Array(zlib.buffer, zlib.byteOffset, zlib.length), bytes };
+    const chunks = chunkBytes(cand.form);
+    const z9 = deflateSync(cand.data, L9);
+    if (best === null || z9.length + chunks < best.bytes) best = { form: cand.form, data: cand.data, zlib: z9, bytes: z9.length + chunks };
+    const zf = deflateSync(cand.data, L9F);
+    if (zf.length + chunks < best.bytes) best = { form: cand.form, data: cand.data, zlib: zf, bytes: zf.length + chunks };
+  }
+  // Block splitting on the winner's data only, at the chunk sizes that win on practice.
+  const rowBytes = width * best.form.bpp + 1;
+  for (const rowsPerChunk of [60, 90, 120]) {
+    const split = await deflateSplit(best.data, rowBytes, rowsPerChunk);
+    const bytes = split.length + chunkBytes(best.form);
+    if (bytes < best.bytes) best = { form: best.form, data: best.data, zlib: split, bytes };
   }
   return best;
 }
@@ -453,7 +487,7 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   if (!image.ok) throw new Error(id + '/image.png: ' + image.why);
-  const best = squeeze(image.rgba, image.width, image.height);
+  const best = await squeeze(image.rgba, image.width, image.height);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'image.png'), pngOfForm(image.width, image.height, best.form, best.zlib));
 }
