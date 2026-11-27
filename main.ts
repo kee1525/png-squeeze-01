@@ -2,12 +2,13 @@
 // Strategy: decode the stored input PNG, then screen every lossless form (palette by
 // count / luminance / greedy-neighbour order, grey / grey+alpha / RGB / RGBA, tRNS key
 // when one transparent value covers all transparency) against every filter choice
-// (fixed 0-4, per-row minimum-sum and fewest-pairs heuristics), weigh each by its real
-// zlib size, and write the winner with zlib level 9. The winner is re-weighed with
-// the Z_FILTERED strategy and with block splitting (a fresh Huffman table every
-// 60/90/120 rows via Z_SYNC_FLUSH, dictionary kept), and the smallest stream wins.
-// Deterministic: no clock, no randomness, every tie broken by a fixed order, so two
-// runs write identical bytes. Node 22 built-ins only; nothing installed, no network.
+// (fixed 0-4, per-row minimum-sum and fewest-pairs heuristics, and per-row brute force
+// by real deflate cost), weigh each by its real zlib size, and write the winner with
+// zlib level 9. The winner is re-weighed with the Z_FILTERED strategy and with block
+// splitting (a fresh Huffman table every 60/90/120 rows via Z_SYNC_FLUSH, dictionary
+// kept), and the smallest stream wins. Deterministic: no clock, no randomness, every
+// tie broken by a fixed order, so two runs write identical bytes. Node 22 built-ins
+// only; nothing installed, no network.
 import { deflateSync, inflateSync, createDeflate, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -351,9 +352,17 @@ function pairsOf(row, seen, stamp) {
   }
   return n;
 }
+const BRUTE_CONTEXT = 32768;
+const BRUTE_LEVEL = 4;
 function filtered(samples, width, height, bpp, choice, raw) {
   const stride = width * bpp;
-  const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
+  // Trial rows carry the filter byte at [0] (brute force deflates the whole row);
+  // minsum/pairs cost only the filtered bytes in subarray(1).
+  const trial = Array.from({ length: 5 }, (_, t) => {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    return row;
+  });
   const seen = new Uint32Array(65536);
   let stamp = 0;
   for (let y = 0; y < height; y++) {
@@ -365,18 +374,22 @@ function filtered(samples, width, height, bpp, choice, raw) {
       filterRow(choice, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
       continue;
     }
+    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
     let type = 0;
     let best = Infinity;
     for (let t = 0; t < 5; t++) {
-      filterRow(t, cur, prev, bpp, trial[t]);
-      const cost = choice === 'minsum' ? signedSum(trial[t]) : pairsOf(trial[t], seen, ++stamp);
+      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+      let cost;
+      if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
+      else if (choice === 'pairs') cost = pairsOf(trial[t].subarray(1), seen, ++stamp);
+      else cost = deflateSync(trial[t], before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
       if (cost < best) {
         best = cost;
         type = t;
       }
     }
     raw[at] = type;
-    raw.set(trial[type], at + 1);
+    raw.set(trial[type].subarray(1), at + 1);
   }
   return raw;
 }
@@ -386,8 +399,8 @@ const L6 = Object.freeze({ level: 6, memLevel: 8 });
 const L9 = Object.freeze({ level: 9, memLevel: 9 });
 const L9F = Object.freeze({ level: 9, memLevel: 9, strategy: constants.Z_FILTERED });
 const FILTERS_PALETTE = [0];
-const FILTERS_PALETTE_LUM = [0, 'minsum'];
-const FILTERS_CHANNELS = [0, 1, 2, 3, 4, 'minsum', 'pairs'];
+const FILTERS_PALETTE_LUM = [0, 'minsum', 'brute'];
+const FILTERS_CHANNELS = [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'];
 function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
